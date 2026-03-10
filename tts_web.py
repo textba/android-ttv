@@ -1190,19 +1190,57 @@ def _play_done_chime():
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+def _watch_files():
+    """Background thread: exec-replace the process when a watched file changes."""
+    watch = [pathlib.Path(__file__).resolve(), MAKE_VIDEO_PY.resolve()]
+    mtimes = {}
+    for f in watch:
+        try:
+            mtimes[str(f)] = f.stat().st_mtime
+        except OSError:
+            pass
+    while True:
+        time.sleep(1)
+        for path, old_mt in list(mtimes.items()):
+            try:
+                new_mt = pathlib.Path(path).stat().st_mtime
+                if new_mt != old_mt:
+                    print(f"\n[auto-reload] {pathlib.Path(path).name} changed — restarting...\n")
+                    # Replace this process; pass --no-browser so the tab stays open
+                    new_argv = [a for a in sys.argv if a != "--no-browser"] + ["--no-browser"]
+                    os.execv(sys.executable, [sys.executable] + new_argv)
+            except OSError:
+                pass
+
+
 def main():
     parser = argparse.ArgumentParser(description="TTS Generator web interface")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--no-reload", action="store_true", help="Disable auto-reload on file change")
     args = parser.parse_args()
 
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    url    = f"http://127.0.0.1:{args.port}"
+    # Brief retry loop so a fast reload doesn't fail to bind the port
+    for attempt in range(10):
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+            break
+        except OSError:
+            if attempt == 9:
+                raise
+            time.sleep(0.4)
+
+    url = f"http://127.0.0.1:{args.port}"
     print(f"TTS Generator running at  {url}")
+    if not args.no_reload:
+        print("Auto-reload ON  — server restarts automatically when tts_web.py is saved")
     print("Press Ctrl+C to stop.\n")
 
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+
+    if not args.no_reload:
+        threading.Thread(target=_watch_files, daemon=True).start()
 
     try:
         server.serve_forever()
