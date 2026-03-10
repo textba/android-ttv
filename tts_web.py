@@ -29,7 +29,7 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 # ---------------------------------------------------------------------------
@@ -154,11 +154,53 @@ def ocr_image(image_path):
 _log_queue = []
 _log_lock  = threading.Lock()
 
+# Job state (non-blocking generate)
+_job_lock = threading.Lock()
+_job = {"running": False, "result": None}
+
+# Video progress state
+_vp_lock = threading.Lock()
+_vp = {
+    "active":        False,
+    "phase":         "",
+    "start_time":    0.0,
+    "current_frame": 0,
+    "total_frames":  0,
+    "output_path":   "",
+}
+
+def _vp_reset():
+    with _vp_lock:
+        _vp.update({"active": False, "phase": "", "start_time": 0.0,
+                    "current_frame": 0, "total_frames": 0, "output_path": ""})
+
+def _vp_start(output_path):
+    with _vp_lock:
+        _vp.update({"active": True, "phase": "rendering frames",
+                    "start_time": time.time(), "current_frame": 0,
+                    "total_frames": 0, "output_path": output_path})
+
+def _vp_update_frames(current, total):
+    with _vp_lock:
+        _vp["current_frame"] = current
+        _vp["total_frames"]  = total
+        _vp["phase"]         = "rendering frames"
+
+def _vp_set_phase(phase):
+    with _vp_lock:
+        _vp["phase"] = phase
+
 def _push_log(msg, level="info"):
     with _log_lock:
         _log_queue.append({"msg": msg, "level": level, "t": time.time()})
         if len(_log_queue) > 500:
             _log_queue.pop(0)
+    # Parse frame progress out of log lines so progress endpoint stays fresh
+    m = re.search(r'rendered (\d+)/(\d+) frames', msg)
+    if m:
+        _vp_update_frames(int(m.group(1)), int(m.group(2)))
+    elif "Encoding with ffmpeg" in msg:
+        _vp_set_phase("encoding with ffmpeg")
 
 def _pop_logs(since: float):
     with _log_lock:
@@ -367,9 +409,47 @@ HTML = r"""<!DOCTYPE html>
   .toast.error { border-left: 3px solid var(--red); }
   @keyframes fadein { from { opacity:0; transform:translateY(8px); } to { opacity:1; transform:none; } }
 
+  /* ── Video progress card ── */
+  .progress-stats {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .stat {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .stat-label { font-size: 11px; color: var(--fg2); text-transform: uppercase; letter-spacing: .05em; }
+  .stat-value { font-size: 20px; font-weight: 600; color: var(--bright); font-variant-numeric: tabular-nums; }
+  .stat-value.highlight { color: var(--accent); }
+  .pbar-outer {
+    height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden;
+    border: 1px solid var(--border);
+  }
+  .pbar-inner {
+    height: 100%; background: var(--blue); border-radius: 4px;
+    transition: width .5s ease;
+  }
+  .pbar-inner.indeterminate {
+    width: 35% !important;
+    animation: slide 1.4s infinite ease-in-out;
+  }
+  @keyframes slide {
+    0%   { margin-left: -35%; }
+    100% { margin-left: 100%; }
+  }
+  .phase-label { font-size: 12px; color: var(--fg2); margin-top: 6px; text-align: center; }
+
   @media (max-width: 600px) {
     .service-grid { grid-template-columns: 1fr; }
     .action-row { flex-direction: column; align-items: stretch; }
+    .progress-stats { grid-template-columns: repeat(2,1fr); }
   }
 </style>
 </head>
@@ -488,8 +568,33 @@ HTML = r"""<!DOCTYPE html>
   </div>
 
   <!-- Progress bar -->
-  <div class="progress-wrap" id="progress-wrap">
-    <div class="progress-bar indeterminate" id="progress-bar"></div>
+  <!-- Video progress card (shown only during video generation) -->
+  <div class="card" id="video-progress-card" style="display:none">
+    <div class="card-header">Video Generation Progress</div>
+    <div class="card-body">
+      <div class="progress-stats">
+        <div class="stat">
+          <span class="stat-label">Elapsed</span>
+          <span class="stat-value" id="vp-elapsed">0s</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Frames</span>
+          <span class="stat-value" id="vp-frames">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">File Written</span>
+          <span class="stat-value" id="vp-size">—</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Est. Time Left</span>
+          <span class="stat-value highlight" id="vp-eta">—</span>
+        </div>
+      </div>
+      <div class="pbar-outer">
+        <div class="pbar-inner indeterminate" id="vp-bar" style="width:0%"></div>
+      </div>
+      <div class="phase-label" id="vp-phase">Initialising…</div>
+    </div>
   </div>
 
   <!-- Log -->
@@ -639,13 +744,26 @@ async function uploadScreenshot(input) {
   input.value = "";
 }
 
+// ── Time formatting ────────────────────────────────────────────────────────
+function fmtTime(secs) {
+  if (secs < 0)  return "—";
+  if (secs < 60) return Math.round(secs) + "s";
+  const m = Math.floor(secs / 60), s = Math.round(secs % 60);
+  return m + "m " + String(s).padStart(2,"0") + "s";
+}
+function fmtKB(kb) {
+  if (kb <= 0)      return "—";
+  if (kb < 1024)    return kb + " KB";
+  return (kb / 1024).toFixed(1) + " MB";
+}
+
 // ── Generate ──────────────────────────────────────────────────────────────
 async function generate(makeVideo) {
   const text = document.getElementById("text-input").value.trim();
   if (!text) { toast("Please enter some text first.", "error"); return; }
   const pngPath = window._pngServerPath || "";
   if (makeVideo && !pngPath) { toast("Please upload a screenshot PNG first (see the Output section).", "error"); return; }
-  setBusy(true);
+  setBusy(true, makeVideo);
   document.getElementById("status-msg").textContent = makeVideo ? "Generating audio + video..." : "Generating audio...";
   const body = {
     text,
@@ -664,16 +782,72 @@ async function generate(makeVideo) {
     body: JSON.stringify(body)
   });
   const d = await r.json();
-  setBusy(false);
-  if (d.ok) {
-    lastAudioPath = d.audio_path;
-    document.getElementById("btn-open").disabled = false;
-    document.getElementById("status-msg").textContent = "Done: " + (d.video_path ? "audio + video saved" : "audio saved");
-    toast(makeVideo ? "Video saved to Downloads!" : "Audio saved to Downloads!", "ok");
-  } else {
-    document.getElementById("status-msg").textContent = "Error";
+  if (!d.ok) {
+    setBusy(false, makeVideo);
     toast("Error: " + d.error, "error");
+    return;
   }
+  // Job started — poll for completion
+  pollJob(makeVideo);
+}
+
+let _jobPollHandle = null;
+let _vpPollHandle  = null;
+
+function pollJob(makeVideo) {
+  _jobPollHandle = setInterval(async () => {
+    const r  = await fetch("/api/job-status");
+    const st = await r.json();
+    if (!st.running && st.result !== null) {
+      clearInterval(_jobPollHandle);
+      clearInterval(_vpPollHandle);
+      hideProgress();
+      setBusy(false, makeVideo);
+      const res = st.result;
+      if (res.ok) {
+        if (res.audio_path) {
+          lastAudioPath = res.audio_path;
+          document.getElementById("btn-open").disabled = false;
+        }
+        document.getElementById("status-msg").textContent =
+          res.video_path ? "Done: audio + video saved" : "Done: audio saved";
+        toast(makeVideo ? "Video saved to Downloads!" : "Audio saved to Downloads!", "ok");
+      } else {
+        document.getElementById("status-msg").textContent = "Error";
+        toast("Error: " + (res.error || "Unknown error"), "error");
+      }
+    }
+  }, 800);
+}
+
+// ── Video progress polling ─────────────────────────────────────────────────
+function startProgressPoll() {
+  _vpPollHandle = setInterval(async () => {
+    const r = await fetch("/api/video-progress");
+    const p = await r.json();
+    if (!p.active) return;
+    document.getElementById("video-progress-card").style.display = "block";
+    document.getElementById("vp-elapsed").textContent = fmtTime(p.elapsed);
+    document.getElementById("vp-frames").textContent  =
+      p.total > 0 ? p.current + "/" + p.total + " (" + p.pct + "%)" : "—";
+    document.getElementById("vp-size").textContent    = fmtKB(p.file_kb);
+    document.getElementById("vp-eta").textContent     = p.eta >= 0 ? "~" + fmtTime(p.eta) : "—";
+    document.getElementById("vp-phase").textContent   = p.phase || "working…";
+    const bar = document.getElementById("vp-bar");
+    if (p.pct > 0) {
+      bar.classList.remove("indeterminate");
+      bar.style.width = p.pct + "%";
+    } else {
+      bar.classList.add("indeterminate");
+    }
+  }, 1000);
+}
+
+function hideProgress() {
+  document.getElementById("video-progress-card").style.display = "none";
+  const bar = document.getElementById("vp-bar");
+  bar.classList.add("indeterminate");
+  bar.style.width = "0%";
 }
 
 async function openAudio() {
@@ -696,9 +870,8 @@ function startLogPoll() {
 function appendLog(msg, level="info") {
   const el = document.getElementById("log");
   const line = document.createElement("div");
-  const ts = new Date().toLocaleTimeString();
   line.className = "log-" + (level==="ok"?"ok":level==="error"?"error":level==="warn"?"warn":"info");
-  line.textContent = "[" + ts + "] " + msg;
+  line.textContent = msg;
   el.appendChild(line);
   el.scrollTop = el.scrollHeight;
 }
@@ -708,12 +881,11 @@ function clearLog() {
 }
 
 // ── Busy state ────────────────────────────────────────────────────────────
-function setBusy(b) {
+function setBusy(b, videoMode=false) {
   busy = b;
   document.getElementById("btn-audio").disabled = b;
   document.getElementById("btn-video").disabled = b;
-  const pw = document.getElementById("progress-wrap");
-  pw.classList.toggle("visible", b);
+  if (b && videoMode) startProgressPoll();
 }
 
 // ── Toast ──────────────────────────────────────────────────────────────────
@@ -791,6 +963,38 @@ class Handler(BaseHTTPRequestHandler):
             since = float(qs.get("since", ["0"])[0])
             self._send_json(_pop_logs(since))
 
+        elif path == "/api/job-status":
+            with _job_lock:
+                self._send_json({"running": _job["running"], "result": _job["result"]})
+
+        elif path == "/api/video-progress":
+            with _vp_lock:
+                p = dict(_vp)
+            if p["active"]:
+                elapsed = time.time() - p["start_time"]
+                file_kb = 0
+                if p["output_path"] and pathlib.Path(p["output_path"]).exists():
+                    file_kb = os.path.getsize(p["output_path"]) // 1024
+                eta = -1
+                pct = 0
+                if p["total_frames"] > 0 and p["current_frame"] > 0:
+                    pct = round(p["current_frame"] / p["total_frames"] * 100)
+                    fps_rate = p["current_frame"] / elapsed if elapsed > 0 else 0
+                    if fps_rate > 0:
+                        eta = int((p["total_frames"] - p["current_frame"]) / fps_rate)
+                self._send_json({
+                    "active":   True,
+                    "phase":    p["phase"],
+                    "elapsed":  round(elapsed, 1),
+                    "current":  p["current_frame"],
+                    "total":    p["total_frames"],
+                    "pct":      pct,
+                    "file_kb":  file_kb,
+                    "eta":      eta,
+                })
+            else:
+                self._send_json({"active": False})
+
         else:
             self.send_response(404)
             self.end_headers()
@@ -813,16 +1017,15 @@ class Handler(BaseHTTPRequestHandler):
 
         elif path == "/api/generate":
             data = json.loads(self._read_body())
-            # Run in thread so we don't block the server
-            result = {}
-            ev = threading.Event()
+            with _job_lock:
+                if _job["running"]:
+                    self._send_json({"ok": False, "error": "Already running"}, 409)
+                    return
+                _job["running"] = True
+                _job["result"]  = None
             threading.Thread(target=self._generate_worker,
-                             args=(data, result, ev), daemon=True).start()
-            ev.wait(timeout=600)
-            if result.get("ok"):
-                self._send_json(result)
-            else:
-                self._send_json(result, 500)
+                             args=(data,), daemon=True).start()
+            self._send_json({"ok": True, "started": True})
 
         elif path == "/api/open":
             data = json.loads(self._read_body())
@@ -906,7 +1109,8 @@ class Handler(BaseHTTPRequestHandler):
             try: os.unlink(tmp_path)
             except: pass
 
-    def _generate_worker(self, data, result, ev):
+    def _generate_worker(self, data):
+        result = {}
         try:
             text       = data["text"]
             svc        = data.get("service", "system")
@@ -933,7 +1137,7 @@ class Handler(BaseHTTPRequestHandler):
             size_kb = os.path.getsize(actual) // 1024
             _push_log(f"Audio saved: {actual}  ({size_kb} KB)", "ok")
             Handler.last_audio_path = actual
-            result["ok"] = True
+            result["ok"]         = True
             result["audio_path"] = actual
 
             if make_video:
@@ -941,12 +1145,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not pathlib.Path(png_path).exists():
                     raise FileNotFoundError(f"Screenshot PNG not found: {png_path}")
                 if not shutil.which("ffmpeg"):
-                    raise RuntimeError(
-                        "ffmpeg not found on PATH.\n"
-                        "Install with: winget install Gyan.FFmpeg"
-                    )
+                    raise RuntimeError("ffmpeg not found. Install with: winget install Gyan.FFmpeg")
                 video_out = str(out_dir / f"doc_video_{ts}.mp4")
                 _push_log("Starting video generation...")
+                _vp_start(video_out)
                 cmd = [sys.executable, "-u", str(MAKE_VIDEO_PY),
                        "--audio",      actual,
                        "--screenshot", png_path,
@@ -957,18 +1159,23 @@ class Handler(BaseHTTPRequestHandler):
                 for line in proc.stdout:
                     _push_log(line.rstrip())
                 proc.wait()
+                _vp_reset()
                 if proc.returncode != 0:
                     raise RuntimeError("make_doc_video.py exited with an error")
-                _push_log(f"Video saved: {video_out}", "ok")
+                size_mb = os.path.getsize(video_out) / 1024 / 1024
+                _push_log(f"Video saved: {video_out}  ({size_mb:.1f} MB)", "ok")
                 result["video_path"] = video_out
                 _play_done_chime()
 
         except Exception as e:
             _push_log(f"Error: {e}", "error")
-            result["ok"] = False
+            result["ok"]    = False
             result["error"] = str(e)
+            _vp_reset()
         finally:
-            ev.set()
+            with _job_lock:
+                _job["running"] = False
+                _job["result"]  = result
 
 
 def _play_done_chime():
@@ -989,7 +1196,7 @@ def main():
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
 
-    server = HTTPServer(("127.0.0.1", args.port), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     url    = f"http://127.0.0.1:{args.port}"
     print(f"TTS Generator running at  {url}")
     print("Press Ctrl+C to stop.\n")
