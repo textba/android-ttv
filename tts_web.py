@@ -462,10 +462,10 @@ HTML = r"""<!DOCTYPE html>
       <div>
         <label>Screenshot PNG (for video generation)</label>
         <div class="row" style="align-items:center;gap:12px">
-          <button class="btn-secondary" onclick="document.getElementById('png-file-input').click()" style="flex:0 0 auto">
-            📂&nbsp; Upload Screenshot PNG
+          <button class="btn-orange" onclick="document.getElementById('png-file-input').click()" style="flex:0 0 auto">
+            📂&nbsp; Choose Screenshot PNG
           </button>
-          <span id="png-filename" style="font-size:13px;color:var(--fg2)">No file selected</span>
+          <span id="png-filename" style="font-size:13px;color:var(--fg2)">No file chosen — click to upload</span>
         </div>
         <input type="file" id="png-file-input" accept="image/png,image/*" style="display:none" onchange="uploadScreenshot(this)">
       </div>
@@ -644,7 +644,7 @@ async function generate(makeVideo) {
   const text = document.getElementById("text-input").value.trim();
   if (!text) { toast("Please enter some text first.", "error"); return; }
   const pngPath = window._pngServerPath || "";
-  if (makeVideo && !pngPath) { toast("Please enter the screenshot PNG path.", "error"); return; }
+  if (makeVideo && !pngPath) { toast("Please upload a screenshot PNG first (see the Output section).", "error"); return; }
   setBusy(true);
   document.getElementById("status-msg").textContent = makeVideo ? "Generating audio + video..." : "Generating audio...";
   const body = {
