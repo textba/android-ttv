@@ -77,8 +77,8 @@ object VideoCreator {
     private const val AUDIO_BPS  = 128_000
     private const val TIMEOUT_US = 10_000L
 
-    private const val TEXT_SIZE_NORMAL    = 38f
-    private const val TEXT_SIZE_HIGHLIGHT = 38f   // same size, highlight via background
+    private const val TEXT_SIZE_NORMAL    = 19f
+    private const val TEXT_SIZE_HIGHLIGHT = 19f   // same size, highlight via background
     private const val LINE_HEIGHT         = 64f
     private const val SENTENCE_GAP        = 24f
     private const val SIDE_PADDING        = 0.82f  // text max-width as fraction of W
@@ -224,13 +224,11 @@ object VideoCreator {
             srcBmp = Bitmap.createBitmap(srcBmp, 0, 0, srcBmp.width, srcBmp.height, m, true)
         }
 
-        // Scale to exactly W wide, preserving aspect ratio
-        val scaledH = (srcBmp.height.toFloat() * W / srcBmp.width).toInt()
-        val scaledBmp = if (srcBmp.width != W) {
-            Bitmap.createScaledBitmap(srcBmp, W, scaledH, true).also { srcBmp.recycle() }
-        } else {
-            srcBmp
-        }
+        // Scale to half the video width (540px), preserving aspect ratio
+        val targetW = W / 2
+        val scaledH = (srcBmp.height.toFloat() * targetW / srcBmp.width).toInt()
+        val scaledBmp = Bitmap.createScaledBitmap(srcBmp, targetW, scaledH, true)
+            .also { srcBmp.recycle() }
 
         // 2. Probe source audio
         val extractor     = MediaExtractor().also { it.setDataSource(audioPath) }
@@ -281,17 +279,20 @@ object VideoCreator {
         val canvas = Canvas(frame)
         canvas.drawColor(Color.parseColor(COLOR_BACKGROUND))
 
+        // Center horizontally (image is narrower than frame)
+        val left = (w - bmp.width) / 2
+
         if (bmp.height <= h) {
-            // Image fits in one frame — center it vertically
+            // Image fits in one frame — center vertically too
             val top = (h - bmp.height) / 2
-            canvas.drawBitmap(bmp, 0f, top.toFloat(), null)
+            canvas.drawBitmap(bmp, left.toFloat(), top.toFloat(), null)
         } else {
-            // Image is taller than frame — scroll through it
+            // Image is taller than frame — scroll vertically, center horizontally
             val maxY  = (bmp.height - h).coerceAtLeast(0)
             val y0    = scrollY.coerceIn(0, maxY)
             val cropH = minOf(h, bmp.height - y0)
-            val src = android.graphics.Rect(0, y0, w, y0 + cropH)
-            val dst = android.graphics.Rect(0, 0, w, cropH)
+            val src = android.graphics.Rect(0, y0, bmp.width, y0 + cropH)
+            val dst = android.graphics.Rect(left, 0, left + bmp.width, cropH)
             canvas.drawBitmap(bmp, src, dst, null)
         }
 
