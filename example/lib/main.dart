@@ -6,6 +6,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:open_filex/open_filex.dart';
+import 'package:image_picker/image_picker.dart';
 import 'video_creator_channel.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -60,6 +61,7 @@ class MyAppState extends State<MyApp> {
   bool   _imageScrollMode = false;
   final  TextEditingController _imagePathCtrl = TextEditingController();
   String? _extractedAssetImagePath;   // set after the PNG is extracted at startup
+  String? _pickedImagePath;           // set after user picks a photo from gallery
 
   // Fallback path (only used if extraction somehow fails)
   static const _defaultImagePath =
@@ -619,6 +621,18 @@ class MyAppState extends State<MyApp> {
         .showSnackBar(SnackBar(content: Text(msg)));
   }
 
+  Future<void> _pickImage() async {
+    final picker = ImagePicker();
+    final picked = await picker.pickImage(source: ImageSource.gallery);
+    if (picked != null) {
+      setState(() {
+        _pickedImagePath = picked.path;
+        _imagePathCtrl.text = picked.path;
+      });
+      _showSnack('Photo selected: ${picked.name}');
+    }
+  }
+
 
   /// Appends an error to a persistent log file and opens it automatically.
   Future<void> _logAndOpenError(String context, dynamic error, [StackTrace? stack]) async {
@@ -720,11 +734,12 @@ Future<void> _createVideo() async {
       // Step 3: Create video using native Android MediaMuxer
       String? publicPath;
       if (_imageScrollMode) {
-        final imgPath = _imagePathCtrl.text.trim().isNotEmpty
-            ? _imagePathCtrl.text.trim()
-            : (_extractedAssetImagePath ?? _defaultImagePath);
+        final imgPath = _pickedImagePath ??
+            (_imagePathCtrl.text.trim().isNotEmpty
+                ? _imagePathCtrl.text.trim()
+                : (_extractedAssetImagePath ?? _defaultImagePath));
         if (!await File(imgPath).exists()) {
-          _showSnack('Image not found: $imgPath\nCopy the PNG to your phone first.');
+          _showSnack('Image not found. Please tap "Choose Photo" to pick one.');
           setState(() => _isCreatingVideo = false);
           return;
         }
@@ -870,35 +885,49 @@ Future<void> _createVideo() async {
             ],
           ),
           if (_imageScrollMode) ...[
-            const Text(
-              'Path to the PNG image to scroll through (copy it to your phone first)',
-              style: TextStyle(fontSize: 11, color: Colors.grey),
-            ),
             const SizedBox(height: 6),
-            TextField(
-              controller: _imagePathCtrl,
-              style: const TextStyle(fontSize: 12),
-              decoration: InputDecoration(
-                labelText: 'Image path on device',
-                hintText: _defaultImagePath,
-                border: const OutlineInputBorder(),
-                prefixIcon: const Icon(Icons.image),
-                suffixIcon: IconButton(
-                  icon: const Icon(Icons.auto_fix_high, size: 18),
-                  tooltip: 'Use bundled screenshot path',
-                  onPressed: () => setState(() =>
-                      _imagePathCtrl.text =
-                          _extractedAssetImagePath ?? _defaultImagePath),
+            Row(
+              children: [
+                ElevatedButton.icon(
+                  onPressed: _pickImage,
+                  icon: const Icon(Icons.photo_library, size: 18),
+                  label: const Text('Choose Photo'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.indigo,
+                    foregroundColor: Colors.white,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    _pickedImagePath != null
+                        ? _pickedImagePath!.split('/').last
+                        : (_extractedAssetImagePath != null
+                            ? 'Using bundled screenshot'
+                            : 'No photo selected'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: _pickedImagePath != null
+                          ? Colors.indigo
+                          : Colors.grey,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+            if (_pickedImagePath != null) ...[
+              const SizedBox(height: 8),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.file(
+                  File(_pickedImagePath!),
+                  height: 120,
+                  width: double.infinity,
+                  fit: BoxFit.cover,
                 ),
               ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              _extractedAssetImagePath != null
-                  ? 'Screenshot bundled with app ✓  $_extractedAssetImagePath'
-                  : 'Screenshot will be extracted from the APK on first run',
-              style: const TextStyle(fontSize: 10, color: Colors.blueGrey),
-            ),
+            ],
             const SizedBox(height: 8),
           ],
           // ── Create Video button ──────────────────────────────────────────
