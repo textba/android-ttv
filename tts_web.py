@@ -38,7 +38,7 @@ from urllib.parse import parse_qs, urlparse
 SCRIPT_DIR    = pathlib.Path(__file__).parent
 CONFIG_FILE   = SCRIPT_DIR / "tts_generator_config.json"
 NARRATION_TXT = SCRIPT_DIR / "example" / "HOW_IT_WORKS_narration.txt"
-SCREENSHOT_PNG = SCRIPT_DIR / "HOW_IT_WORKS_screenshot.png"
+SCREENSHOT_PNG = pathlib.Path(r"C:\Users\pytho\.claude\projects\flut\HOW_IT_WORKS_screenshot.png")
 MAKE_VIDEO_PY  = SCRIPT_DIR / "make_doc_video.py"
 TESSERACT_EXE  = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
@@ -49,6 +49,7 @@ DEFAULT_CFG = {
     "google_api_key": "",
     "google_voice":   "en-US-Standard-B",
     "output_dir":     str(pathlib.Path.home() / "Downloads"),
+    "png_path":       str(SCREENSHOT_PNG),
 }
 
 # ---------------------------------------------------------------------------
@@ -99,6 +100,12 @@ def synthesize_system_tts(text, out_path, log_fn=None):
     return out_path.replace(".mp3", ".wav")
 
 def synthesize_elevenlabs(text, api_key, voice_id, out_path, log_fn=None):
+    if not api_key or not api_key.strip():
+        raise ValueError(
+            "ElevenLabs API key is empty.\n"
+            "Get your key at https://elevenlabs.io/app/settings/api-keys "
+            "and paste it into the API Key field."
+        )
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
     payload = json.dumps({
         "text": text,
@@ -106,9 +113,30 @@ def synthesize_elevenlabs(text, api_key, voice_id, out_path, log_fn=None):
         "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}
     }).encode()
     req = urllib.request.Request(url, data=payload, method="POST",
-        headers={"xi-api-key": api_key, "Content-Type": "application/json", "Accept": "audio/mpeg"})
-    with urllib.request.urlopen(req) as resp:
-        audio = resp.read()
+        headers={
+            "xi-api-key": api_key.strip(),
+            "Content-Type": "application/json",
+            "Accept": "audio/mpeg",
+        })
+    try:
+        with urllib.request.urlopen(req) as resp:
+            audio = resp.read()
+    except urllib.error.HTTPError as e:
+        body = ""
+        try: body = e.read().decode("utf-8", errors="replace")
+        except: pass
+        if e.code == 401:
+            raise RuntimeError(
+                "ElevenLabs returned 401 Unauthorized — your API key is invalid or expired.\n"
+                "Check your key at https://elevenlabs.io/app/settings/api-keys"
+            ) from None
+        elif e.code == 422:
+            raise RuntimeError(
+                f"ElevenLabs returned 422 — voice ID may be wrong.\n"
+                f"Voice ID used: {voice_id}\nDetails: {body[:300]}"
+            ) from None
+        else:
+            raise RuntimeError(f"ElevenLabs HTTP {e.code}: {body[:300]}") from None
     with open(out_path, "wb") as f:
         f.write(audio)
     return out_path
@@ -540,14 +568,18 @@ HTML = r"""<!DOCTYPE html>
         </div>
       </div>
       <div>
-        <label>Screenshot PNG (for video generation)</label>
+        <label>Photo / Image <span style="font-weight:400;color:var(--fg2)">(scrolls top→bottom while audio plays)</span></label>
         <div class="row" style="align-items:center;gap:12px">
           <button class="btn-orange" onclick="document.getElementById('png-file-input').click()" style="flex:0 0 auto">
-            📂&nbsp; Choose Screenshot PNG
+            📷&nbsp; Choose Photo
           </button>
           <span id="png-filename" style="font-size:13px;color:var(--fg2)">No file chosen — click to upload</span>
         </div>
-        <input type="file" id="png-file-input" accept="image/png,image/*" style="display:none" onchange="uploadScreenshot(this)">
+        <input type="file" id="png-file-input" accept="image/*" style="display:none" onchange="uploadScreenshot(this)">
+        <div id="photo-preview-wrap" style="display:none;margin-top:10px">
+          <img id="photo-preview" src="" alt="preview"
+               style="max-width:100%;max-height:220px;border-radius:8px;border:1px solid var(--border);object-fit:contain;background:var(--bg3)">
+        </div>
       </div>
     </div>
   </div>
@@ -635,6 +667,11 @@ async function init() {
     window._pngServerPath = cfg.png_path;
     document.getElementById("png-filename").textContent = cfg.png_path.split(/[\\/]/).pop();
     document.getElementById("png-filename").style.color = "var(--accent)";
+    // Show saved photo preview
+    const previewWrap = document.getElementById("photo-preview-wrap");
+    const previewImg  = document.getElementById("photo-preview");
+    previewImg.src = "/api/photo-preview";
+    previewWrap.style.display = "block";
   }
   setSvc(cfg.service || "system", false);
   // Load narration if available
@@ -719,13 +756,21 @@ async function uploadOcr(input) {
   input.value = "";
 }
 
-// ── Screenshot upload ──────────────────────────────────────────────────────
+// ── Photo / Screenshot upload ──────────────────────────────────────────────
 async function uploadScreenshot(input) {
   const file = input.files[0];
   if (!file) return;
   const label = document.getElementById("png-filename");
   label.textContent = "Uploading...";
   label.style.color = "var(--fg2)";
+
+  // Show local preview immediately
+  const previewWrap = document.getElementById("photo-preview-wrap");
+  const previewImg  = document.getElementById("photo-preview");
+  const localUrl = URL.createObjectURL(file);
+  previewImg.src = localUrl;
+  previewWrap.style.display = "block";
+
   const fd = new FormData();
   fd.append("screenshot", file);
   const r = await fetch("/api/upload-screenshot", {method:"POST", body: fd});
@@ -735,10 +780,11 @@ async function uploadScreenshot(input) {
     label.textContent = file.name + "  ✓";
     label.style.color = "var(--accent)";
     saveSetting("png_path", d.path);
-    appendLog("Screenshot uploaded: " + d.path, "ok");
+    appendLog("Photo uploaded: " + d.path, "ok");
   } else {
     label.textContent = "Upload failed";
     label.style.color = "var(--red)";
+    previewWrap.style.display = "none";
     toast("Upload failed: " + d.error, "error");
   }
   input.value = "";
@@ -762,7 +808,7 @@ async function generate(makeVideo) {
   const text = document.getElementById("text-input").value.trim();
   if (!text) { toast("Please enter some text first.", "error"); return; }
   const pngPath = window._pngServerPath || "";
-  if (makeVideo && !pngPath) { toast("Please upload a screenshot PNG first (see the Output section).", "error"); return; }
+  if (makeVideo && !pngPath) { toast("Please upload a photo first (see the Output section).", "error"); return; }
   setBusy(true, makeVideo);
   document.getElementById("status-msg").textContent = makeVideo ? "Generating audio + video..." : "Generating audio...";
   const body = {
@@ -951,6 +997,19 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/config":
             self._send_json(Handler.cfg)
 
+        elif path == "/api/photo-preview":
+            preview_path = SCRIPT_DIR / "uploaded_screenshot.png"
+            if preview_path.exists():
+                data = preview_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
         elif path == "/api/narration":
             if NARRATION_TXT.exists():
                 self._send_text(NARRATION_TXT.read_text(encoding="utf-8"))
@@ -1056,10 +1115,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         save_path = str(SCRIPT_DIR / "uploaded_screenshot.png")
         try:
-            with open(save_path, "wb") as f:
-                f.write(img_bytes)
-            size_kb = len(img_bytes) // 1024
-            _push_log(f"Screenshot saved: {save_path}  ({size_kb} KB)", "ok")
+            # Use Pillow to convert any format (JPEG, PNG, WEBP, etc.) to PNG
+            import io
+            from PIL import Image as PILImg
+            img = PILImg.open(io.BytesIO(img_bytes)).convert("RGB")
+            img.save(save_path, "PNG")
+            size_kb = os.path.getsize(save_path) // 1024
+            _push_log(f"Photo saved: {save_path}  ({size_kb} KB, {img.width}x{img.height}px)", "ok")
             self._send_json({"ok": True, "path": save_path})
         except Exception as e:
             self._send_json({"ok": False, "error": str(e)}, 500)
@@ -1149,10 +1211,22 @@ class Handler(BaseHTTPRequestHandler):
                 video_out = str(out_dir / f"doc_video_{ts}.mp4")
                 _push_log("Starting video generation...")
                 _vp_start(video_out)
+                # Write narration text to a temp file so make_doc_video can highlight lines
+                import tempfile as _tf
+                narration_tmp = None
+                try:
+                    with _tf.NamedTemporaryFile(mode="w", suffix=".txt",
+                                                delete=False, encoding="utf-8") as nf:
+                        nf.write(text)
+                        narration_tmp = nf.name
+                except Exception:
+                    narration_tmp = None
                 cmd = [sys.executable, "-u", str(MAKE_VIDEO_PY),
                        "--audio",      actual,
                        "--screenshot", png_path,
                        "--output",     video_out]
+                if narration_tmp:
+                    cmd += ["--narration", narration_tmp]
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, text=True,
                                         bufsize=1, encoding="utf-8", errors="replace")
@@ -1160,6 +1234,9 @@ class Handler(BaseHTTPRequestHandler):
                     _push_log(line.rstrip())
                 proc.wait()
                 _vp_reset()
+                if narration_tmp:
+                    try: os.unlink(narration_tmp)
+                    except: pass
                 if proc.returncode != 0:
                     raise RuntimeError("make_doc_video.py exited with an error")
                 size_mb = os.path.getsize(video_out) / 1024 / 1024
@@ -1206,9 +1283,10 @@ def _watch_files():
                 new_mt = pathlib.Path(path).stat().st_mtime
                 if new_mt != old_mt:
                     print(f"\n[auto-reload] {pathlib.Path(path).name} changed — restarting...\n")
-                    # Replace this process; pass --no-browser so the tab stays open
+                    # Spawn a new process then exit this one (os.execv is unreliable on Windows)
                     new_argv = [a for a in sys.argv if a != "--no-browser"] + ["--no-browser"]
-                    os.execv(sys.executable, [sys.executable] + new_argv)
+                    subprocess.Popen([sys.executable] + new_argv)
+                    os._exit(0)
             except OSError:
                 pass
 
