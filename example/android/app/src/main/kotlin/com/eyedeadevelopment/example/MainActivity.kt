@@ -225,7 +225,7 @@ object VideoCreator {
         }
 
         // Scale to half the video width (540px), preserving aspect ratio
-        val targetW = W / 2
+        val targetW = W
         val scaledH = (srcBmp.height.toFloat() * targetW / srcBmp.width).toInt()
         val scaledBmp = Bitmap.createScaledBitmap(srcBmp, targetW, scaledH, true)
             .also { srcBmp.recycle() }
