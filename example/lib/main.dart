@@ -12,7 +12,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'language_helper.dart'; // Import the facade
 import 'elevenlabs_service.dart';
-import 'google_tts_service.dart';
 
 void main() => runApp(const MyApp());
 
@@ -51,8 +50,6 @@ class MyAppState extends State<MyApp> {
 
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
 
-  // TTS service selection: 'elevenlabs' or 'google'
-  String _ttsService = 'elevenlabs';
 
   // Main text input controller (needed so we can pre-fill from bundled asset)
   final TextEditingController _textInputCtrl = TextEditingController();
@@ -67,14 +64,13 @@ class MyAppState extends State<MyApp> {
   static const _defaultImagePath =
       '/storage/emulated/0/Download/HOW_IT_WORKS_screenshot.png';
 
+  // TTS service: 'system' (offline) or 'elevenlabs'
+  String _ttsService = 'system';
+
   // ElevenLabs settings
   String _elApiKey  = '';
   String _elVoiceId = ElevenLabsService.defaultVoiceId;
-  bool   _useElevenLabs = true;
 
-  // Google Cloud TTS settings
-  String _googleApiKey    = '';
-  String _googleVoiceName = GoogleTtsService.defaultVoiceName;
 
   TtsState ttsState = TtsState.stopped;
 
@@ -139,12 +135,9 @@ class MyAppState extends State<MyApp> {
   Future<void> _loadElSettings() async {
     final prefs = await SharedPreferences.getInstance();
     setState(() {
-      _ttsService      = prefs.getString('tts_service') ?? 'elevenlabs';
+      _ttsService      = prefs.getString('tts_service') ?? 'system';
       _elApiKey        = prefs.getString('el_api_key') ?? '';
       _elVoiceId       = prefs.getString('el_voice_id') ?? ElevenLabsService.defaultVoiceId;
-      _useElevenLabs   = prefs.getBool('el_enabled') ?? true;
-      _googleApiKey    = prefs.getString('google_api_key') ?? '';
-      _googleVoiceName = prefs.getString('google_voice_name') ?? GoogleTtsService.defaultVoiceName;
     });
   }
 
@@ -156,7 +149,6 @@ class MyAppState extends State<MyApp> {
     setState(() {
       _elApiKey      = apiKey;
       _elVoiceId     = voiceId;
-      _useElevenLabs = useEl;
     });
   }
 
@@ -164,21 +156,14 @@ class MyAppState extends State<MyApp> {
     required String service,
     required String elKey,
     required String elVoice,
-    required String googleKey,
-    required String googleVoice,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('tts_service',        service);
     await prefs.setString('el_api_key',         elKey);
     await prefs.setString('el_voice_id',        elVoice);
-    await prefs.setString('google_api_key',     googleKey);
-    await prefs.setString('google_voice_name',  googleVoice);
     setState(() {
       _ttsService      = service;
       _elApiKey        = elKey;
       _elVoiceId       = elVoice;
-      _googleApiKey    = googleKey;
-      _googleVoiceName = googleVoice;
     });
   }
 
@@ -481,11 +466,9 @@ class MyAppState extends State<MyApp> {
   }
 
   Future<void> _openElSettings() async {
-    final elKeyCtrl      = TextEditingController(text: _elApiKey);
-    final elVoiceCtrl    = TextEditingController(text: _elVoiceId);
-    final gKeyCtrl       = TextEditingController(text: _googleApiKey);
-    final gVoiceCtrl     = TextEditingController(text: _googleVoiceName);
-    String sheetService  = _ttsService;
+    final elKeyCtrl   = TextEditingController(text: _elApiKey);
+    final elVoiceCtrl = TextEditingController(text: _elVoiceId);
+    String sheetService = _ttsService;
 
     await showModalBottomSheet(
       context: _navigatorKey.currentContext!,
@@ -511,24 +494,28 @@ class MyAppState extends State<MyApp> {
               SegmentedButton<String>(
                 segments: const [
                   ButtonSegment(
+                    value: 'system',
+                    label: Text('Offline'),
+                    icon: Icon(Icons.offline_bolt),
+                  ),
+                  ButtonSegment(
                     value: 'elevenlabs',
                     label: Text('ElevenLabs'),
                     icon: Icon(Icons.graphic_eq),
-                  ),
-                  ButtonSegment(
-                    value: 'google',
-                    label: Text('Google TTS'),
-                    icon: Icon(Icons.cloud),
                   ),
                 ],
                 selected: {sheetService},
                 onSelectionChanged: (s) =>
                     setSheetState(() => sheetService = s.first),
               ),
-              const SizedBox(height: 20),
+              const SizedBox(height: 16),
 
-              // ── ElevenLabs fields ─────────────────────────────────────
-              if (sheetService == 'elevenlabs') ...[
+              if (sheetService == 'system') ...[
+                const Text(
+                  'Uses your device's built-in text-to-speech engine — no internet or API key required.',
+                  style: TextStyle(fontSize: 12, color: Colors.grey),
+                ),
+              ] else ...[
                 const Text(
                   'Get your API key at elevenlabs.io → Profile → API Keys',
                   style: TextStyle(fontSize: 12, color: Colors.grey),
@@ -555,53 +542,21 @@ class MyAppState extends State<MyApp> {
                 ),
               ],
 
-              // ── Google TTS fields ─────────────────────────────────────
-              if (sheetService == 'google') ...[
-                const Text(
-                  'Get your API key at console.cloud.google.com → Text-to-Speech API',
-                  style: TextStyle(fontSize: 12, color: Colors.grey),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: gKeyCtrl,
-                  obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'API Key',
-                    border: OutlineInputBorder(),
-                    prefixIcon: Icon(Icons.key),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: gVoiceCtrl,
-                  decoration: InputDecoration(
-                    labelText: 'Voice Name',
-                    border: const OutlineInputBorder(),
-                    prefixIcon: const Icon(Icons.record_voice_over),
-                    helperText: 'Default: ${GoogleTtsService.defaultVoiceName}',
-                  ),
-                ),
-              ],
-
               const SizedBox(height: 20),
               SizedBox(
                 width: double.infinity,
                 child: ElevatedButton(
                   onPressed: () {
                     _saveTtsSettings(
-                      service:     sheetService,
-                      elKey:       elKeyCtrl.text.replaceAll(RegExp(r'[^\x20-\x7E]'), '').trim(),
-                      elVoice:     elVoiceCtrl.text.trim().isEmpty
+                      service: sheetService,
+                      elKey:   elKeyCtrl.text.replaceAll(RegExp(r'[^\x20-\x7E]'), '').trim(),
+                      elVoice: elVoiceCtrl.text.trim().isEmpty
                           ? ElevenLabsService.defaultVoiceId
                           : elVoiceCtrl.text.trim(),
-                      googleKey:   gKeyCtrl.text.replaceAll(RegExp(r'[^\x20-\x7E]'), '').trim(),
-                      googleVoice: gVoiceCtrl.text.trim().isEmpty
-                          ? GoogleTtsService.defaultVoiceName
-                          : gVoiceCtrl.text.trim(),
                     );
                     Navigator.pop(ctx);
-                    _showSnack(sheetService == 'google'
-                        ? 'Google TTS selected ✓'
+                    _showSnack(sheetService == 'system'
+                        ? 'Offline TTS selected ✓'
                         : 'ElevenLabs selected ✓');
                   },
                   child: const Text('Save'),
@@ -684,17 +639,9 @@ Future<void> _createVideo() async {
       _videoFilePath = null;
     });
 
-    // Check that the selected TTS service is configured
-    final bool usingGoogle  = _ttsService == 'google';
-    final bool hasElKey     = _elApiKey.isNotEmpty;
-    final bool hasGoogleKey = _googleApiKey.isNotEmpty;
-
-    if (usingGoogle && !hasGoogleKey) {
-      _showSnack('Please add a Google TTS API key (tap the gear icon)');
-      setState(() => _isCreatingVideo = false);
-      return;
-    }
-    if (!usingGoogle && !hasElKey) {
+    // Check that the selected service is configured
+    final bool usingSystem = _ttsService == 'system';
+    if (!usingSystem && _elApiKey.isEmpty) {
       _showSnack('Please add an ElevenLabs API key (tap the gear icon)');
       setState(() => _isCreatingVideo = false);
       return;
@@ -709,15 +656,14 @@ Future<void> _createVideo() async {
       final audioFile = File(audioPath);
       if (await audioFile.exists()) await audioFile.delete();
 
-      if (usingGoogle) {
-        _showSnack('Generating audio with Google TTS...');
-        debugPrint('Calling Google TTS API... path: $audioPath');
-        final gTts = GoogleTtsService(
-          apiKey:    _googleApiKey,
-          voiceName: _googleVoiceName,
-        );
-        await gTts.synthesizeToFile(_newVoiceText!, audioPath);
-        debugPrint('Google TTS done. size: ${await audioFile.length()}');
+      if (usingSystem) {
+        _showSnack('Generating audio with device TTS...');
+        debugPrint('Using system TTS... path: $audioPath');
+        await flutterTts.setVolume(volume);
+        await flutterTts.setSpeechRate(rate);
+        await flutterTts.setPitch(pitch);
+        await flutterTts.synthesizeToFile(_newVoiceText!, audioPath);
+        debugPrint('System TTS done. size: ${await audioFile.length()}');
       } else {
         _showSnack('Generating audio with ElevenLabs...');
         debugPrint('Calling ElevenLabs API... path: $audioPath');
@@ -810,18 +756,15 @@ Future<void> _createVideo() async {
               icon: Stack(
                 children: [
                   const Icon(Icons.settings),
-                  if (_elApiKey.isNotEmpty || _googleApiKey.isNotEmpty)
+                  if (_ttsService == 'system' || _elApiKey.isNotEmpty)
                     Positioned(
                       right: 0,
                       top: 0,
                       child: Container(
                         width: 8,
                         height: 8,
-                        decoration: BoxDecoration(
-                          // green = service configured, blue = Google TTS
-                          color: _ttsService == 'google'
-                              ? Colors.blue
-                              : Colors.green,
+                        decoration: const BoxDecoration(
+                          color: Colors.green,
                           shape: BoxShape.circle,
                         ),
                       ),
