@@ -6,6 +6,7 @@ import android.graphics.*
 import android.media.*
 import android.os.Build
 import android.provider.MediaStore
+import androidx.exifinterface.media.ExifInterface
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -208,9 +209,22 @@ object VideoCreator {
 
     // ── Image-scroll video: pan through a tall image while audio plays ───
     fun createImageScroll(context: Context, imagePath: String, audioPath: String, outputPath: String): String {
-        // 1. Load + scale image to W pixels wide
-        val srcBmp = android.graphics.BitmapFactory.decodeFile(imagePath)
+        // 1. Load image and apply EXIF rotation so portrait photos aren't sideways
+        var srcBmp = BitmapFactory.decodeFile(imagePath)
             ?: throw Exception("Could not load image: $imagePath")
+        val exif = ExifInterface(imagePath)
+        val degrees = when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+            ExifInterface.ORIENTATION_ROTATE_90  -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else                                  -> 0f
+        }
+        if (degrees != 0f) {
+            val m = Matrix().apply { postRotate(degrees) }
+            srcBmp = Bitmap.createBitmap(srcBmp, 0, 0, srcBmp.width, srcBmp.height, m, true)
+        }
+
+        // Scale to exactly W wide, preserving aspect ratio
         val scaledH = (srcBmp.height.toFloat() * W / srcBmp.width).toInt()
         val scaledBmp = if (srcBmp.width != W) {
             Bitmap.createScaledBitmap(srcBmp, W, scaledH, true).also { srcBmp.recycle() }
@@ -261,19 +275,25 @@ object VideoCreator {
         return publicPath ?: outputPath
     }
 
-    // ── Crop a 1080×1920 slice from a tall bitmap at the given scroll offset ─
+    // ── Draw one 1080×1920 frame from the image at the given scroll offset ──
     private fun cropImageFrame(bmp: Bitmap, scrollY: Int, w: Int, h: Int): ByteArray {
-        val maxY  = (bmp.height - h).coerceAtLeast(0)
-        val y0    = scrollY.coerceIn(0, maxY)
-        val cropH = minOf(h, bmp.height - y0)
-
         val frame  = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(frame)
         canvas.drawColor(Color.parseColor(COLOR_BACKGROUND))
 
-        val src = android.graphics.Rect(0, y0, w, y0 + cropH)
-        val dst = android.graphics.Rect(0, 0, w, cropH)
-        canvas.drawBitmap(bmp, src, dst, null)
+        if (bmp.height <= h) {
+            // Image fits in one frame — center it vertically
+            val top = (h - bmp.height) / 2
+            canvas.drawBitmap(bmp, 0f, top.toFloat(), null)
+        } else {
+            // Image is taller than frame — scroll through it
+            val maxY  = (bmp.height - h).coerceAtLeast(0)
+            val y0    = scrollY.coerceIn(0, maxY)
+            val cropH = minOf(h, bmp.height - y0)
+            val src = android.graphics.Rect(0, y0, w, y0 + cropH)
+            val dst = android.graphics.Rect(0, 0, w, cropH)
+            canvas.drawBitmap(bmp, src, dst, null)
+        }
 
         return bitmapToNv12(frame, w, h)
     }

@@ -922,9 +922,9 @@ Future<void> _createVideo() async {
                 borderRadius: BorderRadius.circular(8),
                 child: Image.file(
                   File(_pickedImagePath!),
-                  height: 120,
-                  width: double.infinity,
-                  fit: BoxFit.cover,
+
+
+                  fit: BoxFit.contain,
                 ),
               ),
             ],
